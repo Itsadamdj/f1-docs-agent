@@ -8196,5 +8196,35 @@
     "important": true,
     "seen_at": "2026-11-30T00:55:36.145266+00:00",
     "summary": "Aston Martin Aramco F1 Team (Car 18 / Lance Stroll) was fined \u20ac30,000 (\u20ac20,000 suspended) for an unsafe release from the pit box with the car jack still in place."
+  },
+  "/system/files/decision-document/2026_abu_dhabi_grand_prix_-_power_unit_information.pdf": {
+    "title": "Doc 5 - Power Unit Information",
+    "published": "03.12.26 07:58 CET",
+    "important": false,
+    "seen_at": "2026-12-03T11:23:59.296961+00:00"
+  },
+  "/system/files/decision-document/2026_abu_dhabi_grand_prix_-_post-race_checks_on_car_numbers_27_and_05_2026_qatar_gp.pdf": {
+    "title": "Doc 4 - Post-Race Checks on Car Numbers 27 and 05, 2026 Qatar GP",
+    "published": "03.12.26 07:56 CET",
+    "important": false,
+    "seen_at": "2026-12-03T11:24:10.880629+00:00"
+  },
+  "/system/files/decision-document/2026_abu_dhabi_grand_prix_-_timetable_v2.pdf": {
+    "title": "Doc 3 - Timetable V2",
+    "published": "02.12.26 14:02 CET",
+    "important": false,
+    "seen_at": "2026-12-03T11:24:24.378776+00:00"
+  },
+  "/system/files/decision-document/2026_abu_dhabi_grand_prix_-_competition_notes_-_pirelli_preview.pdf": {
+    "title": "Doc 2 - Competition Notes - Pirelli Preview",
+    "published": "02.12.26 11:17 CET",
+    "important": false,
+    "seen_at": "2026-12-03T11:24:38.947663+00:00"
+  },
+  "/system/files/decision-document/2026_abu_dhabi_grand_prix_-_competition_visa.pdf": {
+    "title": "Doc 1 - Competition Visa",
+    "published": "02.12.26 11:01 CET",
+    "important": false,
+    "seen_at": "2026-12-03T11:24:54.759725+00:00"
   }
 }

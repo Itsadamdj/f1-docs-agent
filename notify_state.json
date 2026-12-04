@@ -8226,5 +8226,59 @@
     "published": "02.12.26 11:01 CET",
     "important": false,
     "seen_at": "2026-12-03T11:24:54.759725+00:00"
+  },
+  "/system/files/decision-document/2026_abu_dhabi_grand_prix_-_car_presentation_submissions.pdf": {
+    "title": "Doc 14 - Car Presentation Submissions",
+    "published": "04.12.26 08:00 CET",
+    "important": false,
+    "seen_at": "2026-12-04T07:21:10.187292+00:00"
+  },
+  "/system/files/decision-document/2026_abu_dhabi_grand_prix_-_entry_list.pdf": {
+    "title": "Doc 13 - Entry List",
+    "published": "04.12.26 07:25 CET",
+    "important": false,
+    "seen_at": "2026-12-04T07:21:21.738464+00:00"
+  },
+  "/system/files/decision-document/2026_abu_dhabi_grand_prix_-_self_scrutineering.pdf": {
+    "title": "Doc 12 - Self Scrutineering",
+    "published": "04.12.26 07:01 CET",
+    "important": false,
+    "seen_at": "2026-12-04T07:21:33.428158+00:00"
+  },
+  "/system/files/decision-document/2026_abu_dhabi_grand_prix_-_curfew.pdf": {
+    "title": "Doc 11 - Curfew",
+    "published": "04.12.26 06:50 CET",
+    "important": false,
+    "seen_at": "2026-12-04T07:21:47.866767+00:00"
+  },
+  "/system/files/decision-document/2026_abu_dhabi_grand_prix_-_pu_elements_used_per_driver_up_to_now.pdf": {
+    "title": "Doc 10 - PU Elements used per Driver up to now",
+    "published": "04.12.26 06:43 CET",
+    "important": false,
+    "seen_at": "2026-12-04T07:22:00.724101+00:00"
+  },
+  "/system/files/decision-document/2026_abu_dhabi_grand_prix_-_power_unit_information_v2.pdf": {
+    "title": "Doc 9 - Power Unit Information V2",
+    "published": "03.12.26 16:30 CET",
+    "important": false,
+    "seen_at": "2026-12-04T07:22:12.467723+00:00"
+  },
+  "/system/files/decision-document/2026_abu_dhabi_grand_prix_-_competition_notes_-_circuit_map_pit_lane_drawing_emergency_exits_map_and_red_zone.pdf": {
+    "title": "Doc 8 - Competition Notes - Circuit Map, Pit Lane Drawing, Emergency Exits Map and Red Zone",
+    "published": "03.12.26 15:07 CET",
+    "important": false,
+    "seen_at": "2026-12-04T07:22:25.498848+00:00"
+  },
+  "/system/files/decision-document/2026_abu_dhabi_grand_prix_-_race_directors_competition_notes.pdf": {
+    "title": "Doc 7 - Race Director's Competition Notes",
+    "published": "03.12.26 15:04 CET",
+    "important": false,
+    "seen_at": "2026-12-04T07:22:38.734782+00:00"
+  },
+  "/system/files/decision-document/2026_abu_dhabi_grand_prix_-_car_display_procedure.pdf": {
+    "title": "Doc 6 - Car Display Procedure",
+    "published": "03.12.26 13:18 CET",
+    "important": false,
+    "seen_at": "2026-12-04T07:22:55.034148+00:00"
   }
 }

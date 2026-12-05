@@ -8368,5 +8368,43 @@
     "important": true,
     "seen_at": "2026-12-04T23:12:29.213831+00:00",
     "summary": "Multiple drivers had their lap times deleted in Free Practice 2 for exceeding track limits."
+  },
+  "/system/files/decision-document/2026_abu_dhabi_grand_prix_-_infringement_-_free_practice_3_deleted_lap_times.pdf": {
+    "title": "Doc 34 - Infringement - Free Practice 3 Deleted Lap Times",
+    "published": "05.12.26 13:06 CET",
+    "important": true,
+    "seen_at": "2026-12-05T13:34:50.643973+00:00",
+    "summary": "Multiple drivers had their lap times deleted in Free Practice 3 for exceeding track limits."
+  },
+  "/system/files/decision-document/2026_abu_dhabi_grand_prix_-_infringement_-_free_practice_3_deleted_lap_times_-_double_yellow_flags.pdf": {
+    "title": "Doc 33 - Infringement - Free Practice 3 Deleted Lap Times - Double Yellow Flags",
+    "published": "05.12.26 13:01 CET",
+    "important": true,
+    "seen_at": "2026-12-05T13:35:03.632533+00:00",
+    "summary": "Gabriel Bortoleto, Oliver Bearman, and Nico Hulkenberg had lap times deleted in Free Practice 3 for passing through double yellow flags."
+  },
+  "/system/files/decision-document/2026_abu_dhabi_grand_prix_-_free_practice_3_classification.pdf": {
+    "title": "Doc 32 - Free Practice 3 Classification",
+    "published": "05.12.26 12:46 CET",
+    "important": false,
+    "seen_at": "2026-12-05T13:35:16.720063+00:00"
+  },
+  "/system/files/decision-document/2026_abu_dhabi_grand_prix_-_race_directors_competition_notes_v2.pdf": {
+    "title": "Doc 31 - Race Director's Competition Notes V2",
+    "published": "05.12.26 09:37 CET",
+    "important": false,
+    "seen_at": "2026-12-05T13:35:30.297942+00:00"
+  },
+  "/system/files/decision-document/2026_abu_dhabi_grand_prix_-_curfew_period_3.pdf": {
+    "title": "Doc 30 - Curfew Period 3",
+    "published": "05.12.26 08:52 CET",
+    "important": false,
+    "seen_at": "2026-12-05T13:35:42.804262+00:00"
+  },
+  "/system/files/decision-document/2026_abu_dhabi_grand_prix_-_post-qualifying_procedure.pdf": {
+    "title": "Doc 29 - Post-Qualifying Procedure",
+    "published": "05.12.26 08:47 CET",
+    "important": false,
+    "seen_at": "2026-12-05T13:35:56.132170+00:00"
   }
 }

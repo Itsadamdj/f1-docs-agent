@@ -639,11 +639,14 @@ def track_health(page_ok: bool, now: datetime) -> bool:
     return True
 
 
-def run_state_hook() -> None:
-    if STATE_HOOK:
-        result = subprocess.run(STATE_HOOK, shell=True)
-        if result.returncode:
-            log(f"State hook failed (exit {result.returncode}); will retry later.")
+def run_state_hook() -> bool:
+    """Save progress outside this machine. Returns False if it should be retried."""
+    if not STATE_HOOK:
+        return True
+    result = subprocess.run(STATE_HOOK, shell=True)
+    if result.returncode:
+        log(f"State hook failed (exit {result.returncode}); will retry next check.")
+    return result.returncode == 0
 
 
 def notify_loop(minutes: float) -> int:
@@ -665,8 +668,7 @@ def notify_loop(minutes: float) -> int:
         if not page_ok:
             print("::warning::Could not read documents from the FIA page.", flush=True)
         state = load_state()
-        if state != saved:
-            run_state_hook()
+        if state != saved and run_state_hook():
             saved = state
         active = is_race_weekend(state, now)
         if not active or time.monotonic() + POLL_INTERVAL >= deadline:

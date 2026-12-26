@@ -266,10 +266,10 @@ class LoopTest(Base):
         self.assertTrue(f1.track_health(False, self.NOW + timedelta(hours=2)))
         self.assertEqual(len(self.pushes), 1)
 
-    def test_loop_polls_until_deadline_saving_only_on_change(self):
+    def test_loop_retries_failed_save_then_saves_only_on_change(self):
         clock = [0.0]
         hooks = []
-        self.patch("run_state_hook", lambda: hooks.append(clock[0]))
+        self.patch("run_state_hook", lambda: hooks.append(clock[0]) or len(hooks) > 1)
         out = self.dir / "out"
         with mock.patch.object(f1.time, "monotonic", lambda: clock[0]), \
              mock.patch.object(f1.time, "sleep",
@@ -278,7 +278,7 @@ class LoopTest(Base):
             self.assertEqual(f1.notify_loop(10), 0)
         self.assertGreater(clock[0], 400)
         self.assertLess(clock[0], 600)
-        self.assertEqual(hooks, [0.0])
+        self.assertEqual(hooks, [0.0, f1.POLL_INTERVAL])
         self.assertEqual(out.read_text(), "active=true\n")
 
     def test_exit_code_reports_undelivered_alerts(self):

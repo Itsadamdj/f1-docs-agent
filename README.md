@@ -11,7 +11,7 @@ No third-party Python packages — standard library only.
 | Part | Where | Job |
 |---|---|---|
 | **Laptop agent** (launchd) | this Mac | Downloads PDFs to the Desktop. Runs silently (`F1_NOTIFY=0`) — sends **no** notifications. Only runs while the Mac is awake. |
-| **Cloud notifier** (GitHub Action) | GitHub, 24/7 | The single source of phone notifications. Checks every ~5 min and pushes ntfy alerts for penalties/steward decisions. Does **not** download. |
+| **Cloud notifier** (GitHub Action) | GitHub, 24/7 | The single source of phone notifications. On race weekends it checks every 90 seconds and pushes ntfy alerts for penalties/steward decisions. Does **not** download. |
 
 This split avoids duplicate alerts and means you're notified even when the
 laptop is off — while the files still land on your Desktop whenever it's awake.
@@ -32,18 +32,44 @@ The two keep separate state files so they don't interfere
    to it, so keep it out of any committed file.
 3. Test it: `F1_NTFY_TOPIC=your-topic python3 f1_docs_scraper.py --test-notify`.
 
-## What counts as "important"
+## How the cloud notifier keeps up
 
-**Without Gemini (default):** title/filename contains any of: decision, penalty,
-infringement, offence, summons, reprimand, disqualif, protest, right of review,
-stewards. Edit `IMPORTANT_KEYWORDS` in the script to tune.
+GitHub starts scheduled runs hours late, so the schedule alone can't give timely
+alerts. Instead, while a race weekend is on, one run keeps polling for about
+5 hours and then starts the next. Outside race weekends each run checks once.
 
-**With Gemini (optional, free):** the cloud notifier reads each new PDF with the
-Gemini API and decides whether it's a penalty/steward decision — catching docs
-the keyword list misses — and writes a one-line summary used as the push body
-(e.g. *"5s time penalty for Car 4 (Norris) — track limits, Turn 4"*). If the key
-is missing or the API errors/rate-limits, it automatically falls back to
-keyword matching, so notifications never break.
+- **"Race weekend"** is inferred, not read from a calendar: a new document in the
+  last 3 days, or Thursday–Sunday within 3 weeks of one. The first documents after
+  a longer break can therefore still be a few hours late.
+- **Undelivered pushes** are retried on every check for up to 72 hours. If any are
+  still undelivered when a run ends, the run is marked failed.
+- **If the FIA page can't be read** for 20 minutes you get one warning, and one note
+  when it recovers. An empty page between seasons can trigger this too.
+- **Keepalive:** GitHub disables schedules after 60 days without repository activity,
+  so a small commit is made after 30 quiet days.
+- **To stop it**, disable the workflow in the Actions tab *and* cancel the current
+  run. Code changes take effect when the current run ends, or cancel it and start a
+  new one.
+
+## What you get alerted about
+
+| Document | Alert |
+|---|---|
+| Penalties: time/grid penalties, fines, reprimands, warnings, disqualifications, protests | Its own high-priority push |
+| Summons, "no further action", deleted lap times, classifications/grids that list penalties | Silent, bundled into one push per check |
+| Everything else | None |
+
+**Favourites (optional):** set a repo *variable* `F1_FAVOURITES` to car numbers, e.g.
+`4,81`. Their penalties stay high priority and everyone else's drop to normal. Use
+both of a team's numbers to follow a team.
+
+**With Gemini (optional, free):** the notifier reads each new PDF with the Gemini API
+to pick the category and write the one-line summary used as the push body (e.g. *"5s
+time penalty for Car 4 (Norris) — track limits, Turn 4"*). It retries and tries other
+models when Gemini is overloaded.
+
+**Without Gemini**, or if it keeps failing, the category comes from the title. Edit
+`IMPORTANT_KEYWORDS` and `keyword_category()` in the script to tune.
 
 ### Enabling Gemini
 
@@ -56,6 +82,19 @@ keyword matching, so notifications never break.
 
 Volume is a few dozen PDFs per race weekend — comfortably within the free tier.
 Only the cloud notifier uses Gemini; the laptop agent stays keyword-only.
+
+## Season penalty table
+
+Each run's summary page in the Actions tab shows penalties and penalty points per
+driver. To print it locally:
+
+```bash
+F1_STATE_FILE=notify_state.json python3 f1_docs_scraper.py --report       # latest season
+F1_STATE_FILE=notify_state.json python3 f1_docs_scraper.py --report 2026
+```
+
+It is unofficial, and 2026 penalty points are a minimum: most 2026 documents were
+saved before points were recorded.
 
 ## Running manually
 
@@ -87,5 +126,11 @@ A launchd agent runs the scraper every 120 seconds and at login.
 ## If it stops finding documents
 
 The scraper depends on the FIA page's HTML layout. If FIA changes it, the log
-will show `No documents parsed` — the regexes in `parse_documents()` need
-updating.
+will show `No documents parsed` (and the cloud notifier will push a warning) — the
+regexes in `parse_documents()` need updating.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests
+```

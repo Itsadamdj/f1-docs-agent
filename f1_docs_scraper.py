@@ -14,18 +14,23 @@ Usage:
     python3 f1_docs_scraper.py --watch    # loop forever, checking every INTERVAL
     python3 f1_docs_scraper.py --watch 60 # loop, checking every 60 seconds
     python3 f1_docs_scraper.py --test-notify   # send a test push and exit
+    python3 f1_docs_scraper.py --notify-only [MINUTES]
+                                          # cloud notifier: no downloads; keeps
+                                          # polling for MINUTES on race weekends
+    python3 f1_docs_scraper.py --report [YEAR] # season penalty table (Markdown)
 """
 
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import html
 import base64
 import urllib.request
 import urllib.error
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -64,9 +69,38 @@ DEFAULT_INTERVAL = 120
 # Downloaded PDFs older than this many days are deleted on each run.
 RETENTION_DAYS = 30
 
-# A document is "important" if its title or filename contains any of these
-# (case-insensitive). Tuned for FIA naming: steward decisions are titled
-# "Decision", and penalties show up as Offence / Infringement / Summons / etc.
+# --- Race-weekend polling (cloud notifier) ----------------------------------
+# Seconds between checks while a race weekend is on.
+POLL_INTERVAL = 90
+# "Race weekend" is inferred from document activity, so no calendar is needed:
+# any new document in the last ACTIVE_DAYS, or a Thu-Sun within SEASON_DAYS of one.
+ACTIVE_DAYS = 3
+SEASON_DAYS = 21
+# Warn once when the FIA page has been unreadable for this long.
+OUTAGE_WARN_MINUTES = 20
+# Undelivered pushes are retried on every check until they are this old.
+PENDING_MAX_HOURS = 72
+# Shell command run after state changes, so a long run saves progress as it goes.
+STATE_HOOK = os.environ.get("F1_STATE_HOOK", "")
+
+# Optional: comma-separated car numbers, e.g. "4,81". Penalties for these cars
+# stay high priority; penalties for everyone else arrive at normal priority.
+FAVOURITES = {int(n) for n in re.findall(r"\d+", os.environ.get("F1_FAVOURITES", ""))}
+
+# --- Alert levels -----------------------------------------------------------
+# Every document gets a category, which decides how loudly it is announced:
+#   high -> its own push;  low -> silent, bundled into one push per check.
+LEVELS = {
+    "penalty": "high",
+    "summons": "low",
+    "no_action": "low",
+    "lap_deleted": "low",
+    "repeat_listing": "low",
+    "routine": "none",
+}
+
+# Keyword fallback, used when Gemini is off or failing. A title/filename with
+# none of these is routine.
 IMPORTANT_KEYWORDS = [
     "decision",
     "penalty",
@@ -83,17 +117,21 @@ IMPORTANT_KEYWORDS = [
 
 # --- Gemini (optional) ------------------------------------------------------
 # If GEMINI_API_KEY is set (free tier from https://aistudio.google.com/apikey),
-# the notifier reads each new PDF with Gemini to (a) judge whether it's a
-# penalty/steward decision — catching things the keyword list misses — and
-# (b) write a one-line summary for the push. If the key is absent or the API
-# errors/rate-limits, it silently falls back to keyword matching.
+# the notifier reads each new PDF with Gemini to categorize it and write a
+# one-line summary for the push. If the key is absent or the API keeps failing,
+# it falls back to keyword matching.
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 # Override with GEMINI_MODEL; otherwise these are tried in order until one works.
 GEMINI_MODEL_CANDIDATES = (
     [os.environ["GEMINI_MODEL"]] if os.environ.get("GEMINI_MODEL") else
     ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash-latest"]
 )
-_gemini_model_ok = None  # cached working model name for this process
+GEMINI_ATTEMPTS = 2        # tries per model on overload/timeout
+GEMINI_RETRY_DELAY = 5     # seconds before a retry
+GEMINI_DOC_BUDGET = 90     # stop starting new tries for a document after this
+GEMINI_MIN_GAP = 10        # seconds between documents (free-tier rate limit)
+GEMINI_MAX_FAILURES = 3    # consecutive failed documents before giving up for a check
+_gemini_model_ok = None    # last model that worked in this process
 
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -165,35 +203,86 @@ def event_folder_for(filename: str) -> str:
     return slug.replace("_", " ").strip().title() or "Misc"
 
 
-def is_important(doc: dict) -> bool:
-    haystack = f"{doc['title']} {doc['filename']}".lower()
-    return any(kw in haystack for kw in IMPORTANT_KEYWORDS)
+def title_cars(title: str) -> list:
+    """The car a title is about. Later numbers ("collision with Car 41") are not."""
+    m = re.search(r"\bcar (\d+)", title, re.IGNORECASE)
+    return [int(m.group(1))] if m else []
+
+
+def keyword_category(doc: dict) -> str:
+    """Categorize from the title/filename alone."""
+    text = f"{doc['title']} {doc['filename'].replace('_', ' ')}".lower()
+    if not any(kw in text for kw in IMPORTANT_KEYWORDS):
+        return "routine"
+    if "summons" in text:
+        return "summons"
+    if "deleted lap" in text:
+        return "lap_deleted"
+    # "Decision - Car 6 - Alleged ..." is how the FIA titles cleared incidents;
+    # actual breaches are titled "Infringement" (or a plain "Decision - Car 4").
+    if "decision" in text and "alleged" in text:
+        return "no_action"
+    return "penalty"
 
 
 GEMINI_PROMPT = (
-    "You are monitoring official FIA Formula 1 documents. Decide whether THIS "
-    "document is a PENALTY or a STEWARDS' DECISION affecting a driver or car — "
-    "e.g. a time penalty, grid-place drop, fine, reprimand, disqualification, "
-    "or a stewards' ruling on an on-track incident or protest. Routine documents "
-    "(timetables, entry lists, classifications, scrutineering, event/competition "
-    "notes, championship points, car presentations) are NOT important.\n\n"
-    "Reply with EXACTLY ONE line and nothing else:\n"
-    "  SKIP\n"
-    "    -- if it is not a penalty or stewards' decision; or\n"
-    "  ALERT: <one concise sentence — driver/car, the offence, and the outcome>\n"
-    "    -- if it is.\n"
+    "You are monitoring official FIA Formula 1 documents. Categorize THIS document:\n"
+    "- penalty: it announces a sanction on a driver or team: time or grid "
+    "penalty, drive-through, pit lane start, fine, reprimand, warning, "
+    "disqualification; or it rules on a protest or right of review.\n"
+    "- no_action: a stewards' decision that imposes no sanction.\n"
+    "- lap_deleted: the only consequence is deleted lap times.\n"
+    "- summons: a driver or team is called to the stewards; no outcome yet.\n"
+    "- repeat_listing: a classification, starting grid or component list that "
+    "mentions penalties or breaches as part of a wider listing.\n"
+    "- routine: anything else (timetables, entry lists, clean classifications, "
+    "scrutineering, event notes, championship points).\n\n"
+    "summary: one concise sentence with the driver and car number, the offence "
+    "and the outcome, including any penalty points; empty for routine.\n"
+    "cars: numbers of the cars sanctioned or summoned, not other cars involved.\n"
+    "penalty_points: super licence points imposed by this document, else 0.\n"
 )
+GEMINI_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "category": {"type": "STRING", "enum": list(LEVELS)},
+        "summary": {"type": "STRING"},
+        "cars": {"type": "ARRAY", "items": {"type": "INTEGER"}},
+        "penalty_points": {"type": "INTEGER"},
+    },
+    "required": ["category", "summary", "cars", "penalty_points"],
+}
+
+
+def parse_gemini(payload: dict) -> dict:
+    """Extract the assessment; raises ValueError if it is cut off or malformed."""
+    try:
+        candidate = payload["candidates"][0]
+        if candidate.get("finishReason", "STOP") != "STOP":
+            raise ValueError(f"incomplete answer ({candidate['finishReason']})")
+        text = "".join(part.get("text", "") for part in candidate["content"]["parts"])
+        data = json.loads(text)
+        if data["category"] not in LEVELS:
+            raise ValueError(f"unknown category {data['category']!r}")
+        return {
+            "category": data["category"],
+            "summary": " ".join(str(data.get("summary") or "").split()),
+            "cars": [int(c) for c in data.get("cars") or []],
+            "penalty_points": int(data.get("penalty_points") or 0),
+        }
+    except (KeyError, IndexError, TypeError, AttributeError) as e:
+        raise ValueError(f"unexpected answer format ({e!r})")
 
 
 def gemini_assess(pdf_bytes: bytes, title: str):
-    """Use Gemini to classify + summarize a PDF.
+    """Categorize + summarize a PDF with Gemini.
 
-    Returns (important: bool, summary: str), or (None, "") if Gemini is
-    unavailable or errored — signalling the caller to fall back to keywords.
+    Returns a dict (see parse_gemini), or None if every attempt failed —
+    signalling the caller to fall back to keywords.
     """
     global _gemini_model_ok
     if not GEMINI_API_KEY:
-        return None, ""
+        return None
     body = json.dumps({
         "contents": [{"parts": [
             {"inline_data": {
@@ -202,42 +291,67 @@ def gemini_assess(pdf_bytes: bytes, title: str):
             }},
             {"text": GEMINI_PROMPT + f"\nDocument title: {title}"},
         ]}],
-        # 2.5-flash spends "thinking" tokens from this budget before answering,
-        # so keep it generous or the one-line answer gets truncated.
-        "generationConfig": {"temperature": 0, "maxOutputTokens": 1024},
+        # "Thinking" tokens also come out of this budget, so keep it generous
+        # or the answer gets truncated.
+        "generationConfig": {
+            "temperature": 0,
+            "maxOutputTokens": 8192,
+            "responseMimeType": "application/json",
+            "responseSchema": GEMINI_SCHEMA,
+        },
     }).encode()
 
-    # Prefer a model already known to work this run; else probe candidates.
-    models = [_gemini_model_ok] if _gemini_model_ok else GEMINI_MODEL_CANDIDATES
+    deadline = time.monotonic() + GEMINI_DOC_BUDGET
+    # Start with the model that last worked, but keep the others as backup.
+    models = sorted(GEMINI_MODEL_CANDIDATES, key=lambda m: m != _gemini_model_ok)
     for model in models:
-        url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
-               f"{model}:generateContent?key={GEMINI_API_KEY}")
-        req = urllib.request.Request(
-            url, data=body, headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                payload = json.loads(resp.read())
-            text = (payload["candidates"][0]["content"]["parts"][0]["text"]
-                    or "").strip()
-            _gemini_model_ok = model
-            if text.upper().startswith("ALERT"):
-                summary = text.split(":", 1)[1].strip() if ":" in text else text
-                return True, summary
-            return False, ""
-        except urllib.error.HTTPError as e:
-            if e.code in (400, 403, 404):       # bad/unknown model -> try next
-                log(f"Gemini model '{model}' unavailable (HTTP {e.code}); trying next.")
-                continue
-            log(f"Gemini error (HTTP {e.code}); falling back to keywords.")
-            return None, ""
-        except Exception as e:
-            log(f"Gemini call failed ({e}); falling back to keywords.")
-            return None, ""
-    log("No working Gemini model found; falling back to keywords. "
-        "Set GEMINI_MODEL to a valid model name.")
-    return None, ""
+        for attempt in range(GEMINI_ATTEMPTS):
+            if time.monotonic() > deadline:
+                log("Gemini is taking too long; falling back to keywords.")
+                return None
+            if attempt:
+                time.sleep(GEMINI_RETRY_DELAY)
+            req = urllib.request.Request(
+                "https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{model}:generateContent",
+                data=body, method="POST",
+                headers={"Content-Type": "application/json",
+                         "x-goog-api-key": GEMINI_API_KEY},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=45) as resp:
+                    result = parse_gemini(json.loads(resp.read()))
+                _gemini_model_ok = model
+                return result
+            except urllib.error.HTTPError as e:
+                log(f"Gemini model '{model}': HTTP {e.code}.")
+                if e.code < 500:     # rejected or rate-limited: try next model
+                    break
+            except Exception as e:
+                log(f"Gemini model '{model}' failed: {e}")
+    log("No Gemini model answered; falling back to keywords.")
+    return None
+
+
+def assess(doc: dict, use_gemini: bool) -> tuple:
+    """Return (assessment dict, gemini_failed)."""
+    category = keyword_category(doc)
+    result = {"category": category, "cars": title_cars(doc["title"])}
+    if not use_gemini:
+        return result, False
+    try:
+        answer = gemini_assess(http_get(doc["url"]), doc["title"])
+    except Exception as e:
+        log(f"Could not read {doc['filename']}: {e}")
+        return result, False
+    if answer is None:
+        return result, True
+    if answer["category"] == "routine" and category != "routine":
+        # Never let the model drop a document whose title says it matters.
+        answer["category"] = category if LEVELS[category] == "low" else "no_action"
+    if not answer["cars"]:
+        answer["cars"] = result["cars"]
+    return answer, False
 
 
 def load_state() -> dict:
@@ -250,7 +364,14 @@ def load_state() -> dict:
 
 
 def save_state(state: dict) -> None:
-    STATE_FILE.write_text(json.dumps(state, indent=2))
+    write_json(STATE_FILE, state)
+
+
+def write_json(path: Path, data: dict) -> None:
+    """Write via a temp file so an interrupted run can't leave half a file."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2))
+    tmp.replace(path)
 
 
 def download_pdf(doc: dict) -> Path:
@@ -291,18 +412,20 @@ def cleanup_old(days: int = RETENTION_DAYS) -> None:
         log(f"Cleanup: deleted {removed} PDF(s) older than {days} days.")
 
 
-def send_push(title: str, message: str, click_url: str = "") -> None:
+def send_push(title: str, message: str, click_url: str = "",
+              priority: str = "high", tags: str = "checkered_flag,rotating_light") -> bool:
+    """Send a push. Returns False if it should be retried later."""
     if not NOTIFY_ENABLED:
         log(f"Notifications disabled (F1_NOTIFY=0); would have pushed: {title}")
-        return
+        return True
     if not NTFY_TOPIC or NTFY_TOPIC.startswith("CHANGE"):
-        log("ntfy topic not configured; skipping push.")
-        return
+        log("ntfy topic not configured; cannot push.")
+        return False
     url = f"{NTFY_SERVER}/{NTFY_TOPIC}"
     headers = {
-        "Title": title.encode("ascii", "ignore").decode(),
-        "Priority": "high",
-        "Tags": "checkered_flag,rotating_light",
+        "Title": title.replace("—", "-").encode("ascii", "ignore").decode(),
+        "Priority": priority,
+        "Tags": tags,
         "User-Agent": USER_AGENT,
     }
     if click_url:
@@ -313,63 +436,136 @@ def send_push(title: str, message: str, click_url: str = "") -> None:
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
             resp.read()
-        log(f"Push sent: {title}")
-    except urllib.error.URLError as e:
+    except Exception as e:
         log(f"Push failed: {e}")
+        return False
+    log(f"Push sent: {title}")
+    return True
+
+
+def push_priority(cars: list) -> str:
+    if FAVOURITES and cars and not FAVOURITES.intersection(cars):
+        return "default"
+    return "high"
+
+
+def flush_pending(state: dict, high_only: bool = False) -> bool:
+    """Send every alert still marked "pending"; True if none are left unsent.
+
+    The mark is cleared (and saved) only once ntfy accepts the push, so a failed
+    push is retried on the next check rather than lost.
+    """
+    now = datetime.now(timezone.utc)
+    low = []
+    for href, entry in state.items():
+        if not entry.get("pending"):
+            continue
+        if now - datetime.fromisoformat(entry["seen_at"]) > timedelta(hours=PENDING_MAX_HOURS):
+            log(f"Giving up on undelivered alert: {entry['title']}")
+            del entry["pending"]
+            save_state(state)
+            continue
+        if entry["level"] == "low":
+            low.append((href, entry))
+            continue
+        event = event_folder_for(href.rsplit("/", 1)[-1])
+        stamp = f"{event} · {entry['published']}".strip(" ·")
+        if not send_push(
+            title=f"F1 — {entry['title']}",
+            message=f"{entry.get('summary', '')}\n{stamp}".strip(),
+            click_url=FIA_BASE + href,
+            priority=push_priority(entry.get("cars", [])),
+        ):
+            return False
+        del entry["pending"]
+        save_state(state)
+    if high_only:
+        return True
+
+    # ntfy turns messages over 4096 bytes into attachments, so send in batches.
+    while low:
+        batch, lines, size = [], [], 0
+        while low:
+            href, entry = low[0]
+            line = f"• {entry.get('summary') or entry['title']}"
+            size += len(line.encode()) + 1
+            if batch and size > 3800:
+                break
+            batch.append(low.pop(0))
+            lines.append(line)
+        one = len(batch) == 1
+        if not send_push(
+            title=f"F1 — {batch[0][1]['title']}" if one
+            else f"F1 — {len(batch)} minor stewards' updates",
+            message=lines[0][2:] if one else "\n".join(lines),
+            click_url=FIA_BASE + batch[0][0] if one else FIA_URL,
+            priority="low",
+            tags="checkered_flag",
+        ):
+            return False
+        for _, entry in batch:
+            del entry["pending"]
+        save_state(state)
+    return True
 
 
 # ---------------------------------------------------------------------------
 # Core check
 # ---------------------------------------------------------------------------
 
-def check_once(notify_only: bool = False) -> None:
-    """One pass over the FIA page.
+def check_once(notify_only: bool = False) -> tuple:
+    """One pass over the FIA page. Returns (page_ok, pushes_ok).
 
     notify_only=True (used by the cloud GitHub Action) skips downloads and
     retention cleanup — it only detects new important docs and pushes.
     """
     state = load_state()
     first_run = len(state) == 0
+    pushes_ok = flush_pending(state)       # anything a previous check couldn't send
 
     try:
         page = http_get(FIA_URL).decode("utf-8", "replace")
     except Exception as e:
         log(f"Failed to fetch FIA page: {e}")
-        return
+        return False, pushes_ok
 
     docs = parse_documents(page)
     if not docs:
         log("No documents parsed — FIA page layout may have changed.")
-        return
+        return False, pushes_ok
 
     new_docs = [d for d in docs if d["href"] not in state]
     log(f"{len(docs)} docs on page, {len(new_docs)} new. (notify_only={notify_only})")
+    # Oldest first (the page lists newest first), with likely-routine docs last
+    # so they never hold up an alert.
+    new_docs.reverse()
+    new_docs.sort(key=lambda d: keyword_category(d) == "routine")
 
-    important_new = []  # list of (doc, summary)
     # Only the cloud notifier uses Gemini, and not while seeding (first run).
     use_gemini = notify_only and not first_run and bool(GEMINI_API_KEY)
+    gemini_failures = 0
+    last_call = None
     for doc in new_docs:
-        important = is_important(doc)
-        summary = ""
-        if use_gemini:
-            try:
-                g_important, g_summary = gemini_assess(http_get(doc["url"]),
-                                                       doc["title"])
-                if g_important is not None:        # None == fall back to keywords
-                    important, summary = g_important, g_summary
-                time.sleep(10)                     # spread bursts well under
-                                                   # free-tier per-minute limits
-            except Exception as e:
-                log(f"Gemini assess failed for {doc['filename']}: {e}")
+        if use_gemini and last_call is not None:
+            time.sleep(max(0, last_call + GEMINI_MIN_GAP - time.monotonic()))
+        last_call = time.monotonic()
+        result, failed = assess(doc, use_gemini)
+        gemini_failures = gemini_failures + 1 if failed else 0
+        if gemini_failures >= GEMINI_MAX_FAILURES:
+            log("Gemini looks down; using keywords for the rest of this check.")
+            use_gemini = False
 
+        level = LEVELS[result["category"]]
         entry = {
             "title": doc["title"],
             "published": doc["published"],
-            "important": important,
+            "important": level != "none",
             "seen_at": datetime.now(timezone.utc).isoformat(),
+            "level": level,
+            **{k: v for k, v in result.items() if v},
         }
-        if summary:
-            entry["summary"] = summary
+        if level != "none" and not first_run:
+            entry["pending"] = True
         if not notify_only:
             try:
                 entry["saved_to"] = str(download_pdf(doc))
@@ -377,28 +573,195 @@ def check_once(notify_only: bool = False) -> None:
                 log(f"Download failed for {doc['filename']}: {e}")
                 continue
         state[doc["href"]] = entry
-        tag = "IMPORTANT" if important else "ok"
-        log(f"  [{tag}] {doc['title']}" + (f" — {summary}" if summary else ""))
-        if important:
-            important_new.append((doc, summary))
-
-    save_state(state)
-    if not notify_only:
-        cleanup_old()
+        summary = entry.get("summary", "")
+        log(f"  [{result['category']}] {doc['title']}" + (f" — {summary}" if summary else ""))
+        if not first_run:
+            save_state(state)
+            if level == "high":
+                pushes_ok = flush_pending(state, high_only=True)
 
     if first_run:
+        save_state(state)
         log(f"First run: seeded {len(new_docs)} existing docs (no push sent).")
-        return
+    else:
+        pushes_ok = flush_pending(state)
+    if not notify_only:
+        cleanup_old()
+    return True, pushes_ok
 
-    for doc, summary in important_new:
-        event = event_folder_for(doc["filename"])
-        stamp = f"{event} · {doc['published']}".strip(" ·")
-        message = f"{summary}\n{stamp}".strip() if summary else stamp
-        send_push(
-            title=f"F1 — {doc['title']}",
-            message=message,
-            click_url=doc["url"],
-        )
+
+# ---------------------------------------------------------------------------
+# Cloud notifier loop
+# ---------------------------------------------------------------------------
+
+def is_race_weekend(state: dict, now: datetime) -> bool:
+    if not state:
+        return False
+    age = now - max(datetime.fromisoformat(e["seen_at"]) for e in state.values())
+    return (age < timedelta(days=ACTIVE_DAYS)
+            or (age < timedelta(days=SEASON_DAYS) and now.weekday() >= 3))
+
+
+def track_health(page_ok: bool, now: datetime) -> bool:
+    """Push one warning per FIA-page outage, and one note when it recovers.
+
+    The outage is remembered in a file so it also spans separate runs.
+    Returns False if the warning could not be delivered.
+    """
+    path = STATE_FILE.with_name(STATE_FILE.stem + "_health.json")
+    try:
+        health = json.loads(path.read_text())
+    except (OSError, ValueError):
+        health = {}
+    if page_ok:
+        if health.get("warned") and not send_push(
+                "F1 notifier recovered", "The FIA documents page is readable again.",
+                click_url=FIA_URL, priority="low", tags="white_check_mark"):
+            return False
+        if health:
+            path.unlink()
+        return True
+    if not health:
+        health = {"failing_since": now.isoformat(), "warned": False}
+        write_json(path, health)
+    since = datetime.fromisoformat(health["failing_since"])
+    if health["warned"] or now - since < timedelta(minutes=OUTAGE_WARN_MINUTES):
+        return True
+    if not send_push(
+            "F1 notifier can't read the FIA page",
+            f"No documents readable since {since:%d %b %H:%M} UTC, so alerts may be "
+            "missing. The site may be down or its layout changed (an empty page is "
+            "normal between seasons).",
+            click_url=FIA_URL, priority="default", tags="warning"):
+        return False
+    health["warned"] = True
+    write_json(path, health)
+    return True
+
+
+def run_state_hook() -> None:
+    if STATE_HOOK:
+        result = subprocess.run(STATE_HOOK, shell=True)
+        if result.returncode:
+            log(f"State hook failed (exit {result.returncode}); will retry later.")
+
+
+def notify_loop(minutes: float) -> int:
+    """Check once, then keep checking for `minutes` while a race weekend is on.
+
+    Returns a process exit code: 1 if alerts are still undelivered, so the
+    failed GitHub run is an alarm that doesn't depend on ntfy.
+    """
+    deadline = time.monotonic() + minutes * 60
+    saved = None
+    while True:
+        page_ok = pushes_ok = False
+        try:
+            page_ok, pushes_ok = check_once(notify_only=True)
+        except Exception as e:
+            log(f"Unexpected error: {e!r}")
+        now = datetime.now(timezone.utc)
+        pushes_ok = track_health(page_ok, now) and pushes_ok
+        if not page_ok:
+            print("::warning::Could not read documents from the FIA page.", flush=True)
+        state = load_state()
+        if state != saved:
+            run_state_hook()
+            saved = state
+        active = is_race_weekend(state, now)
+        if not active or time.monotonic() + POLL_INTERVAL >= deadline:
+            break
+        time.sleep(POLL_INTERVAL)
+
+    # Tells the workflow whether to queue the next run straight away. Never for a
+    # single check: that would restart itself endlessly without a pause.
+    active = active and minutes > 0
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+            f.write(f"active={'true' if active else 'false'}\n")
+    return 0 if pushes_ok else 1
+
+
+# ---------------------------------------------------------------------------
+# Season report
+# ---------------------------------------------------------------------------
+
+POINTS_RE = re.compile(r"\b(\d+|one|two|three|four|five|six) penalty points?\b", re.IGNORECASE)
+NUMBER_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6}
+NO_ACTION_RE = re.compile(
+    r"no further action|no (?:\w+ )?penalty|not to penali[sz]e|no action", re.IGNORECASE)
+LAPS_ONLY_RE = re.compile(r"lap times?\b.*\bdeleted", re.IGNORECASE)
+NAME = r"((?:[^\W\d_][\w'’-]*\.? ){1,3}?[^\W\d_][\w'’-]*)"
+
+
+def report_category(href: str, entry: dict) -> str:
+    """Category of an entry, inferring it for ones saved before categories existed."""
+    if "category" in entry:
+        return entry["category"]
+    category = keyword_category({"title": entry["title"],
+                                 "filename": href.rsplit("/", 1)[-1]})
+    summary = entry.get("summary", "")
+    if category in ("penalty", "no_action") and summary:
+        if NO_ACTION_RE.search(summary):
+            return "no_action"
+        if LAPS_ONLY_RE.search(summary) and not re.search(
+                r"penalty|grid|fined|reprimand|warning", summary, re.IGNORECASE):
+            return "lap_deleted"
+        return "penalty"
+    return category
+
+
+def season_report(state: dict, year: str = "") -> str:
+    """Markdown table of penalties per car for one season (default: latest)."""
+    def season(href):
+        return href.rsplit("/", 1)[-1][:4]
+    year = year or max((season(h) for h in state if season(h).isdigit()), default="")
+    cars, names, unread = {}, {}, 0
+    for href, entry in state.items():
+        if season(href) != year:
+            continue
+        summary = entry.get("summary", "")
+        for pattern, name_first in ((NAME + r" \(Car (\d+)\)", True),
+                                    (r"Car (\d+) \(" + NAME + r"\)", False)):
+            for a, b in re.findall(pattern, summary):
+                name, car = (a, b) if name_first else (b, a)
+                name = re.sub(r"^(?:Drivers?|and) ", "", name)
+                votes = names.setdefault(int(car), {})
+                votes[name] = votes.get(name, 0) + 1
+        if report_category(href, entry) != "penalty":
+            continue
+        affected = entry.get("cars") or title_cars(entry["title"])
+        points = entry.get("penalty_points", 0)
+        if "category" not in entry:
+            m = POINTS_RE.search(summary)
+            points = (NUMBER_WORDS.get(m.group(1).lower()) or int(m.group(1))) if m else 0
+        if not points and ("category" not in entry or not summary):
+            unread += 1        # nobody asked about, or could read, the points
+        for car in set(affected):
+            row = cars.setdefault(car, {"count": 0, "points": 0, "items": []})
+            row["count"] += 1
+            row["points"] += points
+            row["items"].append(
+                (event_folder_for(href.rsplit("/", 1)[-1]), summary or entry["title"]))
+    if not cars:
+        return f"No penalties recorded for {year or 'any season'}."
+
+    def label(car):
+        votes = names.get(car)
+        return f"{max(votes, key=votes.get)} ({car})" if votes else f"Car {car}"
+    order = sorted(cars, key=lambda c: (-cars[c]["points"], -cars[c]["count"], c))
+    out = [f"## F1 {year} penalties", "",
+           "| Driver (car) | Penalties | Penalty points |", "|---|--:|--:|"]
+    out += [f"| {label(c)} | {cars[c]['count']} | {cars[c]['points']} |" for c in order]
+    out += ["", "Unofficial: built from document titles and AI summaries. Includes fines, "
+            "reprimands and warnings, and team breaches filed under a car."]
+    if unread:
+        out += ["", f"**Penalty points are a minimum:** {unread} of these documents were "
+                "saved without recording whether points were given."]
+    for c in order:
+        out += ["", f"### {label(c)}"]
+        out += [f"- **{event}:** {text}" for event, text in cars[c]["items"]]
+    return "\n".join(out)
 
 
 def send_demo() -> None:
@@ -442,14 +805,17 @@ def watch(interval: int) -> None:
 def main() -> None:
     args = sys.argv[1:]
     if args and args[0] == "--test-notify":
-        send_push("F1 docs scraper test", "If you see this, push works ✅",
-                  click_url=FIA_URL)
+        if not send_push("F1 docs scraper test", "If you see this, push works ✅",
+                         click_url=FIA_URL):
+            sys.exit(1)
         return
     if args and args[0] == "--demo":
         send_demo()
         return
     if args and args[0] == "--notify-only":
-        check_once(notify_only=True)
+        sys.exit(notify_loop(float(args[1]) if len(args) > 1 else 0))
+    if args and args[0] == "--report":
+        print(season_report(load_state(), args[1] if len(args) > 1 else ""))
         return
     if args and args[0] == "--watch":
         interval = int(args[1]) if len(args) > 1 else DEFAULT_INTERVAL

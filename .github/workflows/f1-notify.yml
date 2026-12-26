@@ -1,16 +1,23 @@
 name: F1 docs notifier
 
-# Cloud-based notifier: checks the FIA F1 documents page every few minutes and
-# pushes a phone notification (ntfy) for new penalties / steward decisions.
-# Runs 24/7 regardless of whether the laptop is on. It does NOT download PDFs —
-# the local laptop agent handles downloads. State (which docs were already seen)
-# is committed back to the repo as notify_state.json.
+# Cloud-based notifier: checks the FIA F1 documents page and pushes a phone
+# notification (ntfy) for new penalties / steward decisions. Runs regardless of
+# whether the laptop is on. It does NOT download PDFs — the local laptop agent
+# handles downloads. State (which docs were already seen) is committed back to
+# the repo as notify_state.json.
+#
+# GitHub starts scheduled runs hours late, so on race weekends one run keeps
+# polling for ~5 hours and then starts the next. The schedule only has to get
+# that chain going (and restart it if it breaks).
 
 on:
   schedule:
-    # Every 5 minutes. GitHub may delay scheduled runs under load.
-    - cron: "*/5 * * * *"
-  workflow_dispatch: {}        # allow manual runs from the Actions tab
+    - cron: "7,37 * * * *"
+  workflow_dispatch:           # allow manual runs from the Actions tab
+    inputs:
+      minutes:
+        description: "How long to keep polling on a race weekend (0 = check once)"
+        default: "320"
 
 # Never run two checks at once (they'd race on the committed state file).
 concurrency:
@@ -18,39 +25,56 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write              # needed to commit the updated state file
+  contents: write              # commit the updated state file
+  actions: write               # start the next run in the chain
 
 jobs:
   notify:
     runs-on: ubuntu-latest
+    timeout-minutes: 355       # GitHub's hard limit is 360
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The branch tip, not the commit this run was queued on: a queued run
+          # would otherwise start from old state and repeat alerts.
+          ref: ${{ github.ref_name }}
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
 
       - name: Check FIA documents and notify
+        id: check
         env:
           F1_NTFY_TOPIC: ${{ secrets.F1_NTFY_TOPIC }}
           F1_STATE_FILE: notify_state.json
+          F1_STATE_HOOK: .github/scripts/commit_state.sh
           F1_NOTIFY: "1"
+          # Optional repo variable, e.g. "4,81": see README.
+          F1_FAVOURITES: ${{ vars.F1_FAVOURITES }}
           # Optional: enables AI classification + summaries. Without it the
           # notifier falls back to keyword matching. Get a free key at
           # https://aistudio.google.com/apikey
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
-        run: python3 f1_docs_scraper.py --notify-only
+          MINUTES: ${{ inputs.minutes || '320' }}
+        run: python3 f1_docs_scraper.py --notify-only "$MINUTES"
 
       - name: Commit updated state
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          if [[ -n "$(git status --porcelain notify_state.json)" ]]; then
-            git add notify_state.json
-            git commit -m "F1 notifier: update seen-docs state [skip ci]"
-            git pull --rebase --autostash origin "${GITHUB_REF_NAME}" || true
-            git push
-          else
-            echo "No state change."
-          fi
+        if: always()
+        run: .github/scripts/commit_state.sh
+
+      - name: Penalty table
+        if: always()
+        env:
+          F1_STATE_FILE: notify_state.json
+        run: python3 f1_docs_scraper.py --report >> "$GITHUB_STEP_SUMMARY"
+
+      # The concurrency group holds the new run until this one has finished.
+      - name: Start the next run while a race weekend is on
+        if: >-
+          !cancelled() && steps.check.outputs.active == 'true'
+          && github.ref_name == github.event.repository.default_branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run f1-notify.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"
